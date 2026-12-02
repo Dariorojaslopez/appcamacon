@@ -52,3 +52,4 @@ prisma/seed.js
 
 scripts/*
 !scripts/docker-start.sh
+!scripts/create-superadmin.ts
