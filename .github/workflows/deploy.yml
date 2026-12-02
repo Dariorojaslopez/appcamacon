@@ -29,9 +29,7 @@ jobs:
           command_timeout: 15m
 
           script: |
-            set -e
+            set -eu
             cd /root/apps/appcamacon
-            git pull
-            bash scripts/apply-prod-migrations.sh
-            docker-compose down
-            docker-compose up -d --build
+            git pull --ff-only
+            bash scripts/deploy-prod-app.sh

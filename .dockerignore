@@ -1,0 +1,54 @@
+# El contexto de build no debe llevar secretos ni artefactos locales.
+# En ejecución, Compose inyecta .env con env_file. El Dockerfile no recibe
+# esas variables en la construcción: la aplicación las lee al arrancar.
+#
+# public/uploads se excluye porque el volumen nombrado uploads_data está
+# montado en /app/public/uploads y conserva los archivos históricos.
+
+.git
+.github
+.gitlab
+.vscode
+.idea
+.cursor
+
+node_modules
+.next
+out
+dist
+coverage
+
+.env
+.env.*
+*.env
+
+*.log
+logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+*.sql
+!prisma/migrations/**/*.sql
+*.dump
+*.bak
+*.backup
+/backup
+/backups
+/respaldos
+
+/tmp
+/temp
+*.tmp
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+public/uploads
+
+*.md
+prisma/seed.js
+
+scripts/*
+!scripts/docker-start.sh
