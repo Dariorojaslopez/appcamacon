@@ -1,4 +1,4 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { headers } from 'next/headers';
 import { Montserrat } from 'next/font/google';
 import './globals.css';
@@ -10,20 +10,21 @@ const montserrat = Montserrat({
   display: 'swap',
 });
 
+export const viewport: Viewport = {
+  themeColor: '#111485',
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+};
+
 export const metadata: Metadata = {
   title: 'Camacon App',
   description: 'Sistema de gestión de obra para constructora, optimizado para campo y PWA.',
-  themeColor: '#111485',
   manifest: '/manifest.json',
   icons: {
     icon: '/icons/icon-192.png',
     shortcut: '/icons/icon-192.png',
     apple: '/icons/icon-512.png',
-  },
-  viewport: {
-    width: 'device-width',
-    initialScale: 1,
-    viewportFit: 'cover',
   },
 };
 
