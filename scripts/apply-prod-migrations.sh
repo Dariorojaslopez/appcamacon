@@ -31,22 +31,22 @@ for i in $(seq 1 40); do
   sleep 1
 done
 
-if ! docker exec postgres_db psql -U admin -d appdb -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null; then
-  echo "Falló la comprobación de autenticación de PostgreSQL (rol admin, base appdb)." >&2
-  exit 1
-fi
-
-# Usa DATABASE_URL del servicio, inyectada por env_file, sin imprimirla.
-if ! docker-compose run --rm --no-deps -T app node -e 'try{if(!process.env.DATABASE_URL){console.error("DATABASE_URL no esta disponible en el contenedor.");process.exit(1);}const {PrismaClient}=require("@prisma/client");const p=new PrismaClient({log:[],errorFormat:"minimal"});p.$queryRawUnsafe("SELECT 1").then(function(){return p.$disconnect();}).catch(function(){console.error("No se pudo autenticar contra PostgreSQL con la configuracion de la aplicacion.");process.exit(1);});}catch(e){console.error("No se pudo autenticar contra PostgreSQL con la configuracion de la aplicacion.");process.exit(1);}'; then
-  echo "La aplicación no pudo autenticarse en PostgreSQL. No se aplican migraciones." >&2
-  exit 1
-fi
+# pg_isready solo indica que el proceso escucha. La contraseña se comprueba por TCP.
+echo "Comprobando la contraseña efectiva de DATABASE_URL por TCP."
+bash "$ROOT/scripts/check-db-tcp.sh"
 
 LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 
+redact_stream() {
+  sed -E \
+    -e 's#postgres(ql)?://[^[:space:]'\''"]+#postgresql://[redacted]#Ig' \
+    -e 's#(PGPASSWORD=)[^[:space:]]+#\1[redacted]#g' \
+    -e 's#([Pp]assword=)[^[:space:]&]+#\1[redacted]#g'
+}
+
 set +e
-docker-compose run --rm --no-deps app npx prisma migrate deploy 2>&1 | tee "$LOG"
+docker-compose run --rm --no-deps app npx prisma migrate deploy 2>&1 | redact_stream | tee "$LOG"
 EC="${PIPESTATUS[0]}"
 set -e
 

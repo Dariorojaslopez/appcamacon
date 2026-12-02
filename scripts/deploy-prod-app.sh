@@ -47,10 +47,83 @@ if ! docker exec "$POSTGRES_CONTAINER" pg_isready -U admin -d appdb >/dev/null 2
   exit 1
 fi
 
-if ! docker exec "$POSTGRES_CONTAINER" psql -U admin -d appdb -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null; then
-  echo "Falló la comprobación de autenticación de PostgreSQL." >&2
+echo "Comprobando la contraseña efectiva de DATABASE_URL por TCP."
+bash "$ROOT/scripts/check-db-tcp.sh"
+
+CLEANUP_ALLOWED=0
+on_exit() {
+  local ec=$?
+  if [ "$ec" -ne 0 ] && [ "$CLEANUP_ALLOWED" != "1" ]; then
+    echo "El despliegue no terminó correctamente. Se conserva ${ROLLBACK_TAG} y no se ejecuta limpieza de imágenes." >&2
+  fi
+}
+trap on_exit EXIT
+
+norm_id() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^sha256://'
+}
+
+ids_equal() {
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ "$(norm_id "$1")" = "$(norm_id "$2")" ]
+}
+
+perform_rollback() {
+  echo "Restaurando únicamente el servicio Next.js con la imagen anterior." >&2
+  if [ -z "$APP_IMAGE_REF" ] || ! docker image inspect "$ROLLBACK_TAG" >/dev/null 2>&1; then
+    echo "No hay imagen ${ROLLBACK_TAG} para restaurar el aplicativo." >&2
+    return 1
+  fi
+  if ! docker tag "$ROLLBACK_TAG" "$APP_IMAGE_REF"; then
+    echo "No se pudo volver a etiquetar ${ROLLBACK_TAG} como ${APP_IMAGE_REF}." >&2
+    return 1
+  fi
+  if ! docker-compose up -d --no-deps --no-build --force-recreate app; then
+    echo "No se pudo recrear el servicio app con la imagen anterior." >&2
+    return 1
+  fi
+  if [ "$(docker inspect -f '{{.State.Running}}' "$POSTGRES_CONTAINER" 2>/dev/null || true)" != "true" ]; then
+    echo "PostgreSQL no sigue en ejecución tras el rollback." >&2
+    return 1
+  fi
+  local restored expected
+  restored="$(docker inspect -f '{{.Image}}' "$APP_CONTAINER" 2>/dev/null || true)"
+  expected="$(docker image inspect -f '{{.Id}}' "$ROLLBACK_TAG" 2>/dev/null || true)"
+  if ! ids_equal "$restored" "$expected"; then
+    echo "El contenedor restaurado no quedó con la imagen de rollback." >&2
+    return 1
+  fi
+  echo "Rollback aplicado solo al servicio app. ${ROLLBACK_TAG} se conserva. PostgreSQL no se reinició." >&2
+  return 0
+}
+
+fail_http() {
+  echo "$1" >&2
+  if ! perform_rollback; then
+    echo "El rollback automático no pudo completarse. La etiqueta ${ROLLBACK_TAG} sigue disponible y no se eliminan imágenes." >&2
+  fi
   exit 1
-fi
+}
+
+http_code() {
+  curl -sS --connect-timeout 5 --max-time 15 -w '%{http_code}' "$@" || true
+}
+
+wait_code() {
+  local expect="$1"
+  local tries="$2"
+  shift 2
+  local code="" i
+  for i in $(seq 1 "$tries"); do
+    code="$(http_code "$@")"
+    if [ "$code" = "$expect" ]; then
+      printf '%s' "$code"
+      return 0
+    fi
+    sleep 5
+  done
+  printf '%s' "$code"
+  return 1
+}
 
 APP_IMAGE_REF=""
 PREV_ROLLBACK_ID=""
@@ -70,101 +143,67 @@ echo "Aplicando migraciones sin reconstruir y sin tocar el ciclo de vida de Post
 SKIP_BUILD=1 bash "$ROOT/scripts/apply-prod-migrations.sh"
 
 echo "Recreando únicamente el servicio Next.js."
-docker-compose up -d --no-deps --no-build --force-recreate app
+if ! docker-compose up -d --no-deps --no-build --force-recreate app; then
+  echo "No se pudo iniciar el aplicativo nuevo." >&2
+  if ! perform_rollback; then
+    echo "El rollback automático no pudo completarse. La etiqueta ${ROLLBACK_TAG} sigue disponible." >&2
+  fi
+  exit 1
+fi
 
 if [ "$(docker inspect -f '{{.State.Running}}' "$POSTGRES_CONTAINER")" != "true" ]; then
   echo "PostgreSQL no sigue en ejecución tras recrear la aplicación." >&2
+  perform_rollback || echo "El rollback automático no pudo completarse. La etiqueta ${ROLLBACK_TAG} sigue disponible." >&2
   exit 1
 fi
 
-rollback_hint() {
-  echo "Rollback:" >&2
-  if [ -n "$APP_IMAGE_REF" ]; then
-    echo "  docker tag ${ROLLBACK_TAG} ${APP_IMAGE_REF}" >&2
-    echo "  docker-compose up -d --no-deps --no-build --force-recreate app" >&2
-  else
-    echo "  No había imagen previa etiquetada. Revise camacon-app:rollback antes de recrear el servicio app." >&2
-  fi
-}
-
-http_code() {
-  curl -sS -o "$2" -w '%{http_code}' --max-time 10 "$1" || true
-}
-
-echo "Validando HTTP."
-ready=0
-home_code=""
-for _ in $(seq 1 30); do
-  home_code="$(http_code "http://127.0.0.1:3000/" /tmp/camacon-home.html)"
-  if [ "$home_code" = "200" ]; then
-    ready=1
-    break
-  fi
-  sleep 2
-done
-
-if [ "$ready" != "1" ]; then
-  echo "La aplicación no respondió HTTP 200 en /. Último código: ${home_code:-sin respuesta}." >&2
-  rollback_hint
-  exit 1
+echo "Validando HTTP (reintentos durante unos 3 minutos si el puerto aún no responde; cada petición espera como máximo 15 segundos)."
+home_code="$(wait_code 200 36 -o /tmp/camacon-home.html "http://127.0.0.1:3000/")" || true
+if [ "$home_code" != "200" ]; then
+  fail_http "La aplicación no respondió HTTP 200 en /. Último código: ${home_code:-sin respuesta}."
 fi
 
 if ! grep -q 'theme-color' /tmp/camacon-home.html || ! grep -q '#111485' /tmp/camacon-home.html; then
-  echo "El HTML no incluye theme-color #111485." >&2
-  rollback_hint
-  exit 1
+  fail_http "El HTML no incluye theme-color #111485."
 fi
 
 if ! grep -q 'viewport-fit=cover' /tmp/camacon-home.html; then
-  echo "El HTML no conserva viewport-fit=cover." >&2
-  rollback_hint
-  exit 1
+  fail_http "El HTML no conserva viewport-fit=cover."
 fi
 
-manifest_code="$(http_code "http://127.0.0.1:3000/manifest.json" /tmp/camacon-manifest.json)"
+manifest_code="$(wait_code 200 6 -o /tmp/camacon-manifest.json "http://127.0.0.1:3000/manifest.json")" || true
 if [ "$manifest_code" != "200" ] || ! grep -q '#111485' /tmp/camacon-manifest.json; then
-  echo "manifest.json no está disponible o no conserva theme_color #111485." >&2
-  rollback_hint
-  exit 1
+  fail_http "manifest.json no está disponible o no conserva theme_color #111485."
 fi
 
 for asset in /sw.js /offline.html; do
-  asset_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:3000${asset}" || true)"
+  asset_code="$(wait_code 200 6 -o /dev/null "http://127.0.0.1:3000${asset}")" || true
   if [ "$asset_code" != "200" ]; then
-    echo "${asset} respondió ${asset_code:-sin respuesta}." >&2
-    rollback_hint
-    exit 1
+    fail_http "${asset} respondió ${asset_code:-sin respuesta}."
   fi
 done
 
-login_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST http://127.0.0.1:3000/api/auth/login -H 'Content-Type: application/json' -d '{}' || true)"
+login_code="$(wait_code 400 6 -o /dev/null -X POST "http://127.0.0.1:3000/api/auth/login" -H "Content-Type: application/json" -d "{}")" || true
 if [ "$login_code" != "400" ]; then
-  echo "POST /api/auth/login con cuerpo vacío respondió ${login_code:-sin respuesta}; se esperaba 400." >&2
-  rollback_hint
-  exit 1
+  fail_http "POST /api/auth/login con cuerpo vacío respondió ${login_code:-sin respuesta}; se esperaba 400."
 fi
 
-me_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 http://127.0.0.1:3000/api/auth/me || true)"
+me_code="$(wait_code 401 6 -o /dev/null "http://127.0.0.1:3000/api/auth/me")" || true
 if [ "$me_code" != "401" ]; then
-  echo "GET /api/auth/me sin sesión respondió ${me_code:-sin respuesta}; se esperaba 401." >&2
-  rollback_hint
-  exit 1
+  fail_http "GET /api/auth/me sin sesión respondió ${me_code:-sin respuesta}; se esperaba 401."
 fi
 
 rm -f /tmp/camacon-home.html /tmp/camacon-manifest.json
 echo "Validaciones HTTP correctas."
+CLEANUP_ALLOWED=1
 
 echo "Limpiando imágenes obsoletas de CAMACON."
+if [ "$CLEANUP_ALLOWED" != "1" ]; then
+  echo "Limpieza bloqueada: el aplicativo nuevo no quedó validado." >&2
+  exit 1
+fi
 current_id="$(docker inspect -f '{{.Image}}' "$APP_CONTAINER")"
 rollback_id="$(docker image inspect -f '{{.Id}}' "$ROLLBACK_TAG" 2>/dev/null || true)"
-
-norm_id() {
-  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/^sha256://'
-}
-
-ids_equal() {
-  [ -n "${1:-}" ] && [ -n "${2:-}" ] && [ "$(norm_id "$1")" = "$(norm_id "$2")" ]
-}
 
 image_in_use() {
   [ -n "$(docker ps -aq --filter "ancestor=$1")" ]
