@@ -38,6 +38,7 @@ prisma.$queryRawUnsafe('SELECT 1').then(function () {
   return prisma.$disconnect();
 }).then(function () {
   say('PostgreSQL acepto la contrasena de DATABASE_URL por TCP.');
+  process.exit(0);
 }).catch(function () {
   fail('No se pudo autenticar contra PostgreSQL por TCP con la contrasena de DATABASE_URL.');
 });
@@ -56,8 +57,12 @@ cleanup_tmp() { rm -f "$OUT" "$ERR" "$JS_FILE"; }
 trap cleanup_tmp EXIT
 
 set +e
-# El contenido va entre comillas de sustitución para que $queryRawUnsafe no lo expanda Bash.
-docker-compose run --rm --no-deps --no-build -T app node -e "$(cat "$JS_FILE")" >"$OUT" 2>"$ERR"
+# El programa entra por stdin. Así Bash no expande $queryRawUnsafe.
+if docker inspect next_monolith >/dev/null 2>&1; then
+  docker exec -i next_monolith node - < "$JS_FILE" >"$OUT" 2>"$ERR"
+else
+  docker-compose run --rm --no-deps --no-build -T app node - < "$JS_FILE" >"$OUT" 2>"$ERR"
+fi
 EC=$?
 set -e
 

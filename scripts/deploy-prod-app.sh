@@ -57,8 +57,22 @@ fi
 
 if env_has_key DATABASE_URL; then
   echo "DATABASE_URL está en .env. No se imprime el valor."
+elif docker inspect "$APP_CONTAINER" >/dev/null 2>&1; then
+  # El .env de producción no declara DATABASE_URL. Compose usaría la clave por
+  # defecto del archivo y la comprobación TCP abortaría el despliegue.
+  # Se reutiliza la URL ya inyectada en el contenedor vivo, sin imprimirla.
+  live_url="$(docker exec "$APP_CONTAINER" printenv DATABASE_URL 2>/dev/null || true)"
+  live_url="${live_url//$'\r'/}"
+  if [ -z "$live_url" ]; then
+    echo "DATABASE_URL no está en .env ni en el contenedor en ejecución. No se recrea la aplicación." >&2
+    exit 1
+  fi
+  export DATABASE_URL="$live_url"
+  unset live_url
+  echo "DATABASE_URL se tomó del contenedor en ejecución. No se imprime el valor."
 else
-  echo "DATABASE_URL no está en .env o está vacía. No se imprime el valor. Se validará la URL que Compose inyecta al contenedor."
+  echo "DATABASE_URL no está en .env y no hay contenedor en ejecución del que tomarla." >&2
+  exit 1
 fi
 require_env_key JWT_ACCESS_SECRET
 require_env_key JWT_REFRESH_SECRET
