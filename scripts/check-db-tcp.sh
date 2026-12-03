@@ -7,7 +7,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-JS=$(cat <<'JS'
+JS_FILE="$(mktemp)"
+cat > "$JS_FILE" <<'JS'
 const fs = require('fs');
 function say(msg) { fs.writeSync(1, msg + '\n'); }
 function fail(msg) { say(msg); process.exit(1); }
@@ -41,20 +42,22 @@ prisma.$queryRawUnsafe('SELECT 1').then(function () {
   fail('No se pudo autenticar contra PostgreSQL por TCP con la contrasena de DATABASE_URL.');
 });
 JS
-)
 
 if [ "${CAMACON_DB_CHECK_PARSE_ONLY:-0}" = "1" ]; then
-  node -e "$JS"
-  exit $?
+  node "$JS_FILE"
+  ec=$?
+  rm -f "$JS_FILE"
+  exit "$ec"
 fi
 
 OUT="$(mktemp)"
 ERR="$(mktemp)"
-cleanup_tmp() { rm -f "$OUT" "$ERR"; }
+cleanup_tmp() { rm -f "$OUT" "$ERR" "$JS_FILE"; }
 trap cleanup_tmp EXIT
 
 set +e
-docker-compose run --rm --no-deps --no-build -T app node -e "$JS" >"$OUT" 2>"$ERR"
+# El contenido va entre comillas de sustitución para que $queryRawUnsafe no lo expanda Bash.
+docker-compose run --rm --no-deps --no-build -T app node -e "$(cat "$JS_FILE")" >"$OUT" 2>"$ERR"
 EC=$?
 set -e
 
