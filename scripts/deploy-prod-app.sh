@@ -11,11 +11,39 @@ APP_CONTAINER="next_monolith"
 POSTGRES_CONTAINER="postgres_db"
 ROLLBACK_TAG="camacon-app:rollback"
 
+env_has_key() {
+  local key="$1"
+  awk -v key="$key" '
+    function unquote(v) {
+      gsub(/^[ \t]+|[ \t]+$/, "", v)
+      n = length(v)
+      if (n >= 2) {
+        c1 = substr(v, 1, 1)
+        c2 = substr(v, n, 1)
+        if ((c1 == "\"" && c2 == "\"") || (c1 == sprintf("%c", 39) && c2 == sprintf("%c", 39))) {
+          return substr(v, 2, n - 2)
+        }
+      }
+      return v
+    }
+    BEGIN { ok = 0 }
+    {
+      sub(/\r$/, "")
+      sub(/^\357\273\277/, "")
+      if ($0 ~ /^[ \t]*#/) next
+      re = "^[ \t]*(export[ \t]+)?" key "[ \t]*="
+      if (match($0, re)) {
+        val = unquote(substr($0, RSTART + RLENGTH))
+        if (length(val) > 0) ok = 1
+      }
+    }
+    END { exit ok ? 0 : 1 }
+  ' "$ENV_FILE"
+}
+
 require_env_key() {
   local key="$1"
-  if grep -Eq "^[[:space:]]*${key}=[^[:space:]#\"'][^[:space:]]*" "$ENV_FILE" \
-    || grep -Eq "^[[:space:]]*${key}=\"[^\"]+\"" "$ENV_FILE" \
-    || grep -Eq "^[[:space:]]*${key}='[^']+'" "$ENV_FILE"; then
+  if env_has_key "$key"; then
     return 0
   fi
   echo "Falta ${key} en .env o está vacía. No se imprime el valor." >&2
@@ -27,10 +55,14 @@ if [ ! -f "$ENV_FILE" ]; then
   exit 1
 fi
 
-require_env_key DATABASE_URL
+if env_has_key DATABASE_URL; then
+  echo "DATABASE_URL está en .env. No se imprime el valor."
+else
+  echo "DATABASE_URL no está en .env o está vacía. No se imprime el valor. Se validará la URL que Compose inyecta al contenedor."
+fi
 require_env_key JWT_ACCESS_SECRET
 require_env_key JWT_REFRESH_SECRET
-echo "Variables de runtime presentes (valores no mostrados): DATABASE_URL, JWT_ACCESS_SECRET, JWT_REFRESH_SECRET."
+echo "Secretos JWT presentes (valores no mostrados)."
 
 if ! docker inspect "$POSTGRES_CONTAINER" >/dev/null 2>&1; then
   echo "No existe el contenedor ${POSTGRES_CONTAINER}. No se crea ni se inicia PostgreSQL." >&2
